@@ -79,7 +79,7 @@ function PaletteBody({ initial }: { initial: PaletteMode }) {
   };
   const go = (next: PaletteMode) => { revertPreview(); setMode(next); setQuery(''); };
   const back = () => { const parent = PARENT[mode]; if (parent) go(parent); else close(); };
-  const flip = (key: 'wordWrap' | 'smoothCaret' | 'restoreSession' | 'previewTabs' | 'starfield' | 'noteTitle' | 'titleWires') => {
+  const flip = (key: 'wordWrap' | 'smoothCaret' | 'restoreSession' | 'resumeAgents' | 'notifications' | 'previewTabs' | 'pinHeaders' | 'starfield' | 'noteTitle' | 'titleWires') => {
     const patch: Partial<Settings> = { [key]: !useStore.getState().settings[key] };
     useStore.getState().updateSettings(patch);
   };
@@ -137,7 +137,10 @@ function PaletteBody({ initial }: { initial: PaletteMode }) {
       return choose([
         { key: 'caret', label: 'Smooth caret', detail: on(settings.smoothCaret), run: () => flip('smoothCaret') },
         { key: 'preview', label: 'Temporary tabs for opened files', detail: on(settings.previewTabs), run: () => flip('previewTabs') },
+        { key: 'pin', label: 'Pin command header while scrolling', detail: on(settings.pinHeaders), run: () => flip('pinHeaders') },
         { key: 'restore', label: 'Reopen last session on launch', detail: on(settings.restoreSession), run: () => flip('restoreSession') },
+        { key: 'resume', label: 'Resume agent chats on launch', detail: settings.restoreSession ? on(settings.resumeAgents) : 'Off (reopen last session is off)', run: () => flip('resumeAgents') },
+        { key: 'notify', label: 'Notify when a terminal wants you', detail: on(settings.notifications), run: () => flip('notifications') },
         { key: 'scroll', label: `Scroll speed ${settings.scrollSpeed}×`, detail: `click for ${next}×`, run: () => useStore.getState().updateSettings({ scrollSpeed: next }) },
       ]);
     }

@@ -99,6 +99,8 @@ const api = {
     /** The page is drawn and has its terminals back. */
     booted: () => { uncover(); ipcRenderer.send('app:booted'); },
     bootFailed: () => ipcRenderer.send('app:bootFailed'),
+    /** Reloads this window in place, keeping its shells, scrollback and unsaved edits. */
+    reload: () => ipcRenderer.send('app:reload'),
     openExternal: (url: string) => ipcRenderer.send('app:openExternal', url),
     reveal: (file: string) => ipcRenderer.send('app:reveal', file),
     newWindow: () => ipcRenderer.send('app:newWindow'),
@@ -138,6 +140,13 @@ const api = {
      *  and `takeOutsideFiles` collects them. */
     onOutsideFiles: (fn: () => void) => on('app:outsideFiles', fn),
     takeOutsideFiles: () => ipcRenderer.invoke('app:takeOutsideFiles') as Promise<string[]>,
+  },
+  /** Banners outside the window, for a terminal that wants you while the window is not in front (src/lib/notices.ts). */
+  notices: {
+    show: (o: { pane: string; title: string; body: string }) => ipcRenderer.send('notice:show', o),
+    /** A banner was clicked: `fn` is given the terminal it was about. */
+    onOpen: (fn: (pane: string) => void) => on('notice:open', fn),
+    onFailed: (fn: (error: string) => void) => on('notice:failed', fn),
   },
   settings: {
     load: () => ipcRenderer.invoke('settings:load'),

@@ -49,7 +49,7 @@ async function clear(path: string, blank: string | undefined) {
   if (onScreen(s).has(path) || s.dirty[path]) { looked.delete(path); return; }
   if (!(await api.fs.discardBlank(path, res.text))) return;
   const now = useStore.getState();
-  for (const p of Object.values(now.panes)) if (p.kind === 'editor' && p.files.some((f) => f.path === path)) now.closeFile(p.id, path);
+  for (const p of Object.values(now.panes)) if (p.kind === 'editor' && p.files.some((f) => f.path === path)) now.closeFile(p.id, path, { remember: false });
   bus.emit('file.closed', path); // its buffer is let go (monaco.ts)
   bus.emit('fs.changed');
 }

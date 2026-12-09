@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import { api, appInfo, basename, tildify } from './api';
 import { carried, carry, hasCarried } from './handoff';
-import { addLeaf, addNode, Edge, keepLeaves, LayoutNode, leaves, moveLeaf, opposite, removeLeaf, replaceLeaf, setRatio } from './layout';
+import { addLeaf, addNode, cloneLayout, Edge, findParentSplit, keepLeaves, LayoutNode, leaves, moveLeaf, opposite, removeLeaf, replaceLeaf, setRatio } from './layout';
 import { exitDelay } from './motion';
 import { bus, markMoving } from './panes';
 import { applyTheme, getTheme } from './themes';
@@ -14,8 +14,14 @@ export interface TermPane {
   waiting?: boolean;
   branch: string | null; dirty: number; gitRoot: string | null;
   integrated: boolean; atPrompt: boolean; exited: boolean;
+  /** A name you gave it (Rename Terminal). Wins over everything else; kept across launches. */
+  name?: string;
+  /** The title the running program gave itself, like Claude Code's topic for the conversation. Goes when the program ends. */
+  title?: string;
   /** Hidden (⌘U): when it was. It keeps its place in its tab and its program keeps running; it is only off screen. */
   hidden?: number;
+  /** One-shot command to run when this restored terminal reaches its first prompt (e.g. resuming an agent chat). */
+  resume?: string;
 }
 export interface OpenFile {
   path: string; rendered: boolean;
@@ -92,8 +98,15 @@ export interface Settings {
   /** The same for the tab row. (The editor and the file navigator are always solid.) */
   chromeOpacityFocused: number; chromeOpacityUnfocused: number;
   restoreSession: boolean;
+  /** Resume running agent chats (Claude Code, Codex, agy) in their tabs when Astrolabe relaunches. */
+  resumeAgents: boolean;
+  /** A banner when a terminal wants you and its window is not in front: an agent's turn ended or it stopped to ask,
+   *  a long command finished, a program rang the bell or sent a notification of its own. */
+  notifications: boolean;
   /** Files open in a temporary tab until they are saved or double-clicked. Off: every file opened gets a tab that stays. */
   previewTabs: boolean;
+  /** A long block's command header follows you down as you scroll through its output. Off: it stays at the top of its block. */
+  pinHeaders: boolean;
   /** How far a scroll gesture moves, as a multiple of the system's own distance. Applies to terminals, the editor, notes and the navigator. */
   scrollSpeed: number;
   /** Which side of the terminals the code and notes editor sits on. */
@@ -101,7 +114,7 @@ export interface Settings {
 }
 export const DEFAULT_SETTINGS: Settings = {
   theme: 'meridian', zoom: 1, fontSize: 12.5, notesSize: 1, sidebarSize: 12.67, fontWeight: 600, fontFamily: '', notesFont: '', headingFont: '',
-  wordWrap: true, smoothCaret: true, restoreSession: true, previewTabs: true, starfield: true, noteTitle: true, titleWires: true, startDirectory: '', imageUpload: '', noteTemplate: '', onFileClose: '',
+  wordWrap: true, smoothCaret: true, restoreSession: true, resumeAgents: true, notifications: true, previewTabs: true, pinHeaders: true, starfield: true, noteTitle: true, titleWires: true, startDirectory: '', imageUpload: '', noteTemplate: '', onFileClose: '',
   prompt: 'shell', opacityFocused: 0.95, opacityUnfocused: 0.89,
   chromeOpacityFocused: 1, chromeOpacityUnfocused: 0.94, scrollSpeed: 2.5, editorSide: 'right',
 };
@@ -131,8 +144,10 @@ interface State {
   init(): Promise<void>;
   /** `stay` leaves the keyboard where it is and shows both areas. */
   newTab(cwd?: string, opts?: { stay?: boolean }): string;
-  closeTab(id: string): void;
-  closePane(id: string): void;
+  closeTab(id: string, opts?: { remember?: boolean }): void;
+  closePane(id: string, opts?: { remember?: boolean }): void;
+  /** Reopens the tab, split terminal or file closed last (⇧⌘T). False when there is nothing left to reopen. */
+  reopenTab(): Promise<boolean>;
   /** Takes a terminal off screen and leaves it running: the one given, or the one used last in the tab in front. */
   hideTerm(id?: string): void;
   /** Brings a hidden terminal back to its place in its tab, with the keyboard. */
@@ -191,7 +206,7 @@ interface State {
   openFile(path: string, pos?: { line: number; col?: number; end?: boolean; blank?: string } | null, opts?: { blank?: string; stay?: boolean; beside?: Edge; keep?: boolean }): void;
   /** Makes a temporary tab one that stays: in one editor, or wherever the file is open. */
   keepFile(path: string, paneId?: string): void;
-  closeFile(paneId: string, path: string): void;
+  closeFile(paneId: string, path: string, opts?: { remember?: boolean }): void;
   activateFile(paneId: string, path: string): void;
   toggleRendered(paneId: string, path: string): void;
   setDirty(path: string, dirty: boolean): void;
@@ -207,6 +222,19 @@ interface State {
 
 /** The terminals ⇧⌘U last brought back, and when each had been hidden: pressed again, it hides them again. */
 let broughtBack: { id: string; at: number }[] = [];
+
+/** What was closed and can be brought back with ⇧⌘T, oldest first (most recent at the end). */
+export type ClosedEntry =
+  | { kind: 'tab'; index: number; root: LayoutNode; panes: Record<string, { cwd: string; name?: string }>; activePane: string }
+  | { kind: 'pane'; tabId: string; cwd: string; name?: string; edge: Edge; near: string[]; ratio: number; whole?: boolean }
+  | { kind: 'file'; path: string; rendered: boolean; paneId: string; index: number };
+const MAX_CLOSED = 25;
+let closedTabs: ClosedEntry[] = [];
+function pushClosed(entry: ClosedEntry) {
+  closedTabs.push(entry);
+  if (closedTabs.length > MAX_CLOSED) closedTabs.splice(0, closedTabs.length - MAX_CLOSED);
+}
+export function hasClosedTabs() { return closedTabs.length > 0; }
 
 let seq = 0;
 export const uid = (p: string) => `${p}${Date.now().toString(36)}${(seq++).toString(36)}`;
@@ -274,6 +302,7 @@ export const useStore = create<State>((set, get) => ({
       const layout = adopt({ ...left, panes });
       if (layout.tabs.length || layout.editors.root) {
         if (Array.isArray(left.broughtBack)) broughtBack = left.broughtBack.filter((x) => typeof x?.id === 'string' && Number.isFinite(x.at));
+        if (Array.isArray(left.closedTabs)) closedTabs = left.closedTabs.slice(-MAX_CLOSED);
         set({ ready: true, settings, sidebar: left.sidebar, fullscreen: left.fullscreen, ...layout });
         // A file taken out of another window is all its own window holds.
         if (!layout.tabs.length && !left.torn) get().newTab(undefined, { stay: true });
@@ -286,8 +315,13 @@ export const useStore = create<State>((set, get) => ({
     if (settings.restoreSession && (session?.tabs?.length || session?.editors?.root)) {
       const panes: Record<string, Pane> = {};
       for (const p of Object.values((session.panes ?? {}) as Record<string, any>)) {
-        if (p.kind === 'terminal') panes[p.id] = { ...makeTerm(p.cwd), id: p.id };
-        else panes[p.id] = { id: p.id, kind: 'editor', files: p.files ?? [], active: p.active ?? null, reveal: null };
+        if (p.kind === 'terminal') {
+          panes[p.id] = {
+            ...makeTerm(p.cwd), id: p.id,
+            ...(typeof p.name === 'string' && p.name ? { name: p.name } : {}),
+            ...(settings.resumeAgents && typeof p.resume === 'string' && p.resume ? { resume: p.resume } : {}),
+          };
+        } else panes[p.id] = { id: p.id, kind: 'editor', files: p.files ?? [], active: p.active ?? null, reveal: null };
       }
       const layout = adopt({ ...session, panes });
       if (layout.tabs.length || layout.editors.root) {
@@ -312,7 +346,7 @@ export const useStore = create<State>((set, get) => ({
   },
 
   // Closing is two steps: focus moves on at once and the closed thing fades out, then it is removed.
-  closeTab(id) {
+  closeTab(id, opts) {
     const s = get();
     const tab = s.tabs.find((t) => t.id === id);
     if (!tab || s.leaving[id]) return;
@@ -321,15 +355,32 @@ export const useStore = create<State>((set, get) => ({
     // A tab with every terminal hidden is not on screen, so it simply goes.
     if (hid.length === all.length) { removeTab(id); return; }
     // Terminals hidden in this tab stay hidden, and running: only the ones on show close.
+    const shown = all.filter((p) => !hid.includes(p) && !s.leaving[p]);
     const finish = hid.length ? () => removeShown(id, all.filter((p) => !hid.includes(p))) : () => removeTab(id);
     const remaining = tabGroups(s).filter((t) => t.id !== id);
     if (!remaining.length && !liveEditors(s).length) {
       // The window goes with its last tab only when no file is open either, and nothing is hidden.
       if (!hiddenTerms(s).length) { set({ tabs: [], panes: {}, leaving: {}, editors: { root: null, active: '', maximized: false } }); dropBlankNotes(s.panes); api.state.save({ session: null }); api.app.closeWindow(); return; }
       // Hidden terminals are still running, so the window stays, with a new terminal in it.
+      if (opts?.remember !== false) {
+        const snapRoot = keepLeaves(tab.root, (p) => shown.includes(p));
+        if (snapRoot) {
+          const panes: Record<string, { cwd: string; name?: string }> = {};
+          for (const pid of leaves(snapRoot)) { const tp = s.panes[pid]; if (tp?.kind === 'terminal') panes[pid] = { cwd: tp.cwd, ...(tp.name ? { name: tp.name } : {}) }; }
+          pushClosed({ kind: 'tab', index: Math.max(0, tabGroups(s).findIndex((t) => t.id === id)), root: snapRoot, panes, activePane: shown.includes(tab.activePane) ? tab.activePane : shown[0] });
+        }
+      }
       get().newTab();
       fadeOut(id, false, finish);
       return;
+    }
+    if (opts?.remember !== false) {
+      const snapRoot = keepLeaves(tab.root, (p) => shown.includes(p));
+      if (snapRoot) {
+        const panes: Record<string, { cwd: string; name?: string }> = {};
+        for (const pid of leaves(snapRoot)) { const tp = s.panes[pid]; if (tp?.kind === 'terminal') panes[pid] = { cwd: tp.cwd, ...(tp.name ? { name: tp.name } : {}) }; }
+        pushClosed({ kind: 'tab', index: Math.max(0, tabGroups(s).findIndex((t) => t.id === id)), root: snapRoot, panes, activePane: shown.includes(tab.activePane) ? tab.activePane : shown[0] });
+      }
     }
     const wasActive = s.activeTab === id;
     if (!remaining.length) {
@@ -342,7 +393,7 @@ export const useStore = create<State>((set, get) => ({
     fadeOut(id, wasActive, finish);
   },
 
-  closePane(id) {
+  closePane(id, opts) {
     const s = get();
     const tree = treeOf(s, id);
     if (!tree) return;
@@ -358,11 +409,112 @@ export const useStore = create<State>((set, get) => ({
       fadeOut(id, true, () => removePane(id));
       return;
     }
-    if (!rest.length) { get().closeTab(tree.id); return; }
+    if (!rest.length) { get().closeTab(tree.id, opts); return; }
     const tab = s.tabs.find((t) => t.id === tree.id)!;
+    const gone = s.panes[id];
+    if (opts?.remember !== false && gone?.kind === 'terminal') {
+      const shownRoot = keepLeaves(tab.root, (p) => order.includes(p));
+      const loc = shownRoot ? findParentSplit(shownRoot, id) : null;
+      const whole = !!loc && loc.near.length > 1 && rest.every((p) => loc.near.includes(p));
+      pushClosed({ kind: 'pane', tabId: tab.id, cwd: gone.cwd, ...(gone.name ? { name: gone.name } : {}), edge: loc?.edge ?? 'right', near: loc?.near ?? rest, ratio: loc?.ratio ?? 0.5, whole });
+    }
     const next = tab.activePane === id ? rest[Math.min(order.indexOf(id), rest.length - 1)] : tab.activePane;
     set({ tabs: s.tabs.map((t) => (t.id === tab.id ? { ...t, activePane: next, maximized: false } : t)) });
     fadeOut(id, true, () => removePane(id));
+  },
+
+  async reopenTab() {
+    while (closedTabs.length) {
+      const entry = closedTabs.pop()!;
+      if (entry.kind === 'file') {
+        if (!entry.path.startsWith('graph:')) {
+          const st = await api.fs.stat(entry.path);
+          if (!st.exists) continue;
+        }
+        const now = get();
+        const target = liveEditors(now).find((e) => e.id === entry.paneId) ?? null;
+        if (target) {
+          const key = fileKey(target.id, entry.path);
+          const live = target.files.filter((f) => !now.leaving[fileKey(target.id, f.path)]);
+          if (live.some((f) => f.path === entry.path)) continue;
+          const { [key]: _kept, ...leaving } = now.leaving;
+          const existing = target.files.find((f) => f.path === entry.path);
+          const file: OpenFile = existing ? { ...existing, rendered: entry.rendered, temp: undefined } : { path: entry.path, rendered: entry.rendered };
+          const without = target.files.filter((f) => f.path !== entry.path);
+          const before = live[Math.min(entry.index, live.length)]?.path;
+          const pos = before ? without.findIndex((f) => f.path === before) : without.length;
+          const files = [...without];
+          files.splice(pos < 0 ? files.length : pos, 0, file);
+          set({
+            leaving,
+            panes: { ...now.panes, [target.id]: { ...target, files, active: entry.path, reveal: null } },
+            editors: { ...now.editors, active: target.id },
+            focus: 'editor',
+            areas: now.focus === 'terminal' ? { ...now.areas, full: false } : now.areas,
+          });
+          return true;
+        }
+        const activeEd = liveEditors(now).find((e) => e.id === now.editors.active) ?? liveEditors(now)[0] ?? null;
+        if (activeEd && activeEd.files.some((f) => f.path === entry.path && !now.leaving[fileKey(activeEd.id, f.path)])) continue;
+        get().openFile(entry.path, null, { keep: true });
+        if (isMarkdown(entry.path) && !entry.rendered) {
+          const after = get();
+          const ed = after.editors.root ? after.panes[after.editors.active] : null;
+          if (ed?.kind === 'editor') get().toggleRendered(ed.id, entry.path);
+        }
+        return true;
+      }
+      const s = get();
+      if (entry.kind === 'pane') {
+        const tab = s.tabs.find((t) => t.id === entry.tabId && !s.leaving[t.id]);
+        const shown = tab ? shownTerms(s, tab) : [];
+        const pane: TermPane = { ...makeTerm(entry.cwd), ...(entry.name ? { name: entry.name } : {}) };
+        if (tab && shown.length) {
+          const target = entry.whole ? null : entry.near.find((id) => shown.includes(id)) ?? (shown.includes(tab.activePane) ? tab.activePane : null);
+          const splitId = uid('s');
+          const root = setRatio(addLeaf(tab.root, pane.id, target, entry.edge, splitId), splitId, entry.ratio);
+          set({
+            panes: { ...s.panes, [pane.id]: pane },
+            tabs: s.tabs.map((t) => (t.id === tab.id ? { ...t, root, activePane: pane.id, maximized: false } : t)),
+            activeTab: tab.id,
+            focus: 'terminal',
+            areas: s.focus === 'editor' ? { ...s.areas, full: false } : s.areas,
+          });
+          return true;
+        }
+        const tabNew: Tab = { id: uid('tab'), root: { type: 'leaf', pane: pane.id }, activePane: pane.id, maximized: false };
+        const idx = s.tabs.findIndex((t) => t.id === s.activeTab);
+        const tabs = [...s.tabs];
+        tabs.splice(idx + 1, 0, tabNew);
+        set({
+          panes: { ...s.panes, [pane.id]: pane },
+          tabs, activeTab: tabNew.id, focus: 'terminal',
+          areas: s.focus === 'editor' ? { ...s.areas, full: false } : s.areas,
+        });
+        return true;
+      }
+      const idMap = new Map<string, string>();
+      const newPanes: Record<string, Pane> = { ...s.panes };
+      const root = cloneLayout(entry.root, (oldId) => {
+        const info = entry.panes[oldId];
+        const pane: TermPane = { ...makeTerm(info?.cwd ?? startDir(s.settings)), ...(info?.name ? { name: info.name } : {}) };
+        idMap.set(oldId, pane.id);
+        newPanes[pane.id] = pane;
+        return pane.id;
+      }, () => uid('s'));
+      const activePane = idMap.get(entry.activePane) ?? leaves(root)[0];
+      const tab: Tab = { id: uid('tab'), root, activePane, maximized: false };
+      const groups = tabGroups(s);
+      const before = groups[entry.index];
+      const tabs = [...s.tabs];
+      tabs.splice(before ? tabs.indexOf(before) : tabs.length, 0, tab);
+      set({
+        panes: newPanes, tabs, activeTab: tab.id, focus: 'terminal',
+        areas: s.focus === 'editor' ? { ...s.areas, full: false } : s.areas,
+      });
+      return true;
+    }
+    return false;
   },
 
   hideTerm(id) {
@@ -725,13 +877,17 @@ export const useStore = create<State>((set, get) => ({
     set({ panes: { ...s.panes, [pane.id]: pane }, focus, areas, editors: { root, active: pane.id, maximized: false } });
   },
 
-  closeFile(paneId, path) {
+  closeFile(paneId, path, opts) {
     const p = get().panes[paneId];
     const key = fileKey(paneId, path);
     if (!p || p.kind !== 'editor' || get().leaving[key] || get().leaving[paneId]) return;
     const live = p.files.filter((f) => f.path === path || !get().leaving[fileKey(paneId, f.path)]);
     const idx = live.findIndex((f) => f.path === path);
     if (idx < 0) return;
+    if (opts?.remember !== false) {
+      const file = live[idx];
+      pushClosed({ kind: 'file', path: file.path, rendered: file.rendered, paneId, index: idx });
+    }
     const files = live.filter((f) => f.path !== path);
     if (!files.length) {
       // Closing the last file when nothing else is open leaves you at an empty terminal, not a closed app.
@@ -781,6 +937,7 @@ export const useStore = create<State>((set, get) => ({
       // A ⌘N note that is given a name of its own is no longer a blank one to clear away.
       panes[p.id] = p.kind === 'editor' ? { ...p, files: p.files.map((f) => ({ ...f, path: move(f.path), blank: f.path === from ? undefined : f.blank })), active: p.active ? move(p.active) : null, reveal: null } : p;
     }
+    closedTabs = closedTabs.map((e) => (e.kind === 'file' ? { ...e, path: move(e.path) } : e));
     set({ panes, dirty: Object.fromEntries(Object.entries(s.dirty).map(([k, v]) => [move(k), v])) });
   },
 
@@ -904,13 +1061,13 @@ function adopt(saved: SavedLayout): Pick<State, 'tabs' | 'activeTab' | 'panes' |
 }
 
 /** What a page reloading in place leaves for the next one (see handoff.ts). */
-interface Carried extends SavedLayout { sidebar: State['sidebar']; fullscreen: boolean; /** It is a tab taken out of another window (tearoff.ts). */ torn?: boolean; broughtBack?: { id: string; at: number }[] }
+interface Carried extends SavedLayout { sidebar: State['sidebar']; fullscreen: boolean; /** It is a tab taken out of another window (tearoff.ts). */ torn?: boolean; broughtBack?: { id: string; at: number }[]; closedTabs?: ClosedEntry[] }
 carry('layout', (): Carried | null => {
   const s = useStore.getState();
   if (!s.ready || (!s.tabs.length && !s.editors.root)) return null;
   // Whatever was fading out after being closed is gone.
   const tabs = s.tabs.filter((t) => !s.leaving[t.id]);
-  return { tabs, activeTab: s.activeTab, panes: s.panes, editors: s.editors, focus: s.focus, areas: s.areas, termCwd: s.termCwd, sidebar: s.sidebar, fullscreen: s.fullscreen, broughtBack };
+  return { tabs, activeTab: s.activeTab, panes: s.panes, editors: s.editors, focus: s.focus, areas: s.areas, termCwd: s.termCwd, sidebar: s.sidebar, fullscreen: s.fullscreen, broughtBack, closedTabs };
 });
 
 /** Marks something as leaving so it can animate out, then runs `finish` (unless the close was called off meanwhile). */
@@ -1034,9 +1191,14 @@ function shortDir(dir: string) {
   const first = parts[0] === '' ? `/${parts[1]}` : parts[0];
   return `${first}/…/${parts[parts.length - 1]}`;
 }
-/** A terminal is named for where you are and what you are running there: "~/project terminal", "~/project claude". */
+/** A terminal is named for where you are and what you are running there: "~/project terminal", "~/project claude".
+ *  A program that titles itself (Claude Code puts the conversation's topic there) shows that title in place of its
+ *  name, and a name you gave the terminal replaces the whole label. */
 export function termLabel(p: TermPane): { dir: string; app: string } {
-  return { dir: shortDir(tildify(p.gitRoot ?? p.cwd)), app: p.running ? appName(p.command) : 'terminal' };
+  if (p.name) return { dir: '', app: p.name };
+  const dir = shortDir(tildify(p.gitRoot ?? p.cwd));
+  if (!p.running) return { dir, app: 'terminal' };
+  return { dir, app: p.title || appName(p.command) };
 }
 
 // Save the layout so the next launch reopens the same tabs in the same folders, and the same files.
@@ -1052,7 +1214,7 @@ useStore.subscribe((s, prev) => {
     if (!st.tabs.length && !st.editors.root) return;
     const panes: Record<string, unknown> = {};
     for (const p of Object.values(st.panes)) {
-      panes[p.id] = p.kind === 'terminal' ? { id: p.id, kind: p.kind, cwd: p.cwd } : { id: p.id, kind: p.kind, files: p.files, active: p.active };
+      panes[p.id] = p.kind === 'terminal' ? { id: p.id, kind: p.kind, cwd: p.cwd, name: p.name } : { id: p.id, kind: p.kind, files: p.files, active: p.active };
     }
     api.state.save({ session: { tabs: st.tabs.filter((t) => !st.leaving[t.id]), activeTab: st.activeTab, panes, editors: st.editors, focus: st.focus, areas: st.areas, termCwd: st.termCwd }, sidebar: st.sidebar });
   }, 500);

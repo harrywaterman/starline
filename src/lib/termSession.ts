@@ -7,8 +7,9 @@ import { SerializeAddon } from '@xterm/addon-serialize';
 import { api, appInfo, formatDuration, joinPath, tildify } from './api';
 import { carried, carry } from './handoff';
 import { monoFont, pushHistory, refreshFiles } from './monaco';
+import { notice } from './notices';
 import { bus } from './panes';
-import { scrollSpeed, useStore } from './store';
+import { scrollSpeed, TermPane, useStore } from './store';
 import { getTheme, xtermTheme } from './themes';
 import { fileTarget, openLink } from './links';
 import { findMentions, projectIndex, spacedPaths } from './termFiles';
@@ -125,6 +126,10 @@ export class TermSession {
   private current: Block | null = null;
   /** The agent in this terminal has shown its working spinner since it last waited for you. */
   private agentBusy = false;
+  /** The banner for a turn that just ended waits a moment here: for the agent's question to be drawn, if it stopped to ask one. */
+  private turnEnd: number | undefined;
+  /** One-shot command to run once the shell reaches its first prompt (resuming an agent chat after relaunch). */
+  private resumeCmd: string | null = null;
   private tick: number | undefined;
   private settle: number | undefined;
   private parked: number | undefined;
@@ -132,10 +137,11 @@ export class TermSession {
   selected: Block | null = null;
   state: 'boot' | 'prompt' | 'running' = 'boot';
 
-  constructor(readonly id: string, private startCwd: string) {
+  constructor(readonly id: string, private startCwd: string, resume?: string) {
     wire();
     const st = useStore.getState();
     const snap = carried<TermSnap>(`term:${id}`);
+    this.resumeCmd = snap ? null : (resume?.trim() || null);
     this.host = document.createElement('div');
     this.host.className = 'term-host';
     this.layer = document.createElement('div');
@@ -148,7 +154,7 @@ export class TermSession {
       fontWeight: '400', fontWeightBold: '700',
       cursorBlink: true, cursorStyle: 'bar', cursorWidth: 2, cursorInactiveStyle: 'none', allowTransparency: true,
       scrollback: 20000, scrollSensitivity: scrollSpeed(st.settings), fastScrollSensitivity: scrollSpeed(st.settings) * 4, macOptionClickForcesSelection: true, drawBoldTextInBrightColors: false,
-      theme: xtermTheme(getTheme(st.settings.theme)),
+      theme: xtermTheme(getTheme(st.settings.theme)), minimumContrastRatio: getTheme(st.settings.theme).contrast ?? 1,
       // Links a program marks itself (OSC 8): Claude Code sends files as file:// links with a #L line.
       linkHandler: {
         allowNonHttpProtocols: true,
@@ -174,6 +180,20 @@ export class TermSession {
       return true;
     });
     this.term.onTitleChange((title) => this.handleTitle(title));
+    // What a running program does to get your attention: the bell, iTerm2's notification (OSC 9 with a message; the
+    // numbered forms are ConEmu's progress reports and the like, and pass through), and OSC 777 "notify;title;body".
+    this.term.onBell(() => { if (this.state === 'running') notice(this.id, 'bell'); });
+    this.term.parser.registerOscHandler(9, (data) => {
+      if (/^\d+(;|$)/.test(data)) return false;
+      notice(this.id, 'says', { text: data });
+      return true;
+    });
+    this.term.parser.registerOscHandler(777, (data) => {
+      const [verb, title, ...text] = data.split(';');
+      if (verb !== 'notify') return false;
+      notice(this.id, 'says', { title, text: text.join(';') });
+      return true;
+    });
     this.term.attachCustomKeyEventHandler((ev) => this.handleKey(ev));
     this.term.onData((d) => this.fromTerminal(d));
     this.term.onBinary((d) => api.pty.write(this.id, d));
@@ -280,6 +300,11 @@ export class TermSession {
     if (!this.opened) {
       this.opened = true;
       this.term.open(this.host);
+      // Option-drag selects a box, like Ghostty. xterm.js turns column selection off when
+      // macOptionClickForcesSelection is on, so Option does both here: it selects even when a program
+      // has the mouse, and the selection is a rectangle.
+      const sel = (this.term as any)._core?._selectionService;
+      if (sel && typeof sel.shouldColumnSelect === 'function') sel.shouldColumnSelect = (e: MouseEvent | KeyboardEvent) => e.altKey;
       this.host.appendChild(this.layer);
       // The GPU renderer can leave the terminal's own caret painted after focus moves to the command input,
       // which showed as a second caret stuck at the start of the line. Repaint when the terminal lets go.
@@ -331,6 +356,7 @@ export class TermSession {
   applyAppearance(themeId?: string) {
     const st = useStore.getState();
     this.term.options.theme = xtermTheme(getTheme(themeId ?? st.settings.theme));
+    this.term.options.minimumContrastRatio = getTheme(themeId ?? st.settings.theme).contrast ?? 1;
     this.term.options.fontSize = st.settings.fontSize;
     this.term.options.scrollSensitivity = scrollSpeed(st.settings);
     this.term.options.fastScrollSensitivity = scrollSpeed(st.settings) * 4;
@@ -363,7 +389,7 @@ export class TermSession {
         this.pendingHead = this.term.registerMarker(0);
       }
       this.agentBusy = false;
-      store.patchPane(this.id, { cwd, running: false, waiting: false, command: null, integrated: true });
+      store.patchPane(this.id, { cwd, running: false, waiting: false, command: null, title: undefined, integrated: true });
       bus.emit('fs.changed');
       api.git.info(cwd).then((g: { root: string; branch: string; dirty: number } | null) => {
         useStore.getState().patchPane(this.id, { branch: g?.branch ?? null, dirty: g?.dirty ?? 0, gitRoot: g?.root ?? null });
@@ -409,7 +435,7 @@ export class TermSession {
       if (!this.pendingHead || this.pendingHead.isDisposed) {
         this.state = 'running';
         this.agentBusy = false;
-        store.patchPane(this.id, { running: true, waiting: false, atPrompt: false, command });
+        store.patchPane(this.id, { running: true, waiting: false, atPrompt: false, command, title: undefined });
         this.emit('running');
         return;
       }
@@ -427,7 +453,7 @@ export class TermSession {
       this.state = 'running';
       this.select(null);
       this.agentBusy = false;
-      store.patchPane(this.id, { running: true, waiting: false, atPrompt: false, command });
+      store.patchPane(this.id, { running: true, waiting: false, atPrompt: false, command, title: undefined });
       window.clearInterval(this.tick);
       this.tick = window.setInterval(() => this.schedule(), 1000);
       this.emit('running');
@@ -435,20 +461,51 @@ export class TermSession {
     }
   }
 
-  /** Agents put their state in the window title. Claude Code leads it with ✳ while it waits for you and
-   *  with a spinner glyph while it works; the tab only pulses for the second. When a turn ends on a tab
-   *  you are not looking at, the tab flashes as if a command had finished. */
+  /** Agents put their state in the window title. Claude Code and Antigravity lead it with ✳ while they wait for
+   *  you and with a spinner glyph while they work; Codex shows a spinner while it works and none once it stops.
+   *  The tab only pulses while one works. When a turn ends on a tab you are not looking at, the tab flashes as if
+   *  a command had finished, and with the window out of sight a banner says so (notices.ts). */
   private handleTitle(title: string) {
     if (this.state !== 'running') return;
     const glyph = [...title.trimStart()][0] ?? '';
     const store = useStore.getState();
-    if (glyph === '✳') {
-      store.patchPane(this.id, { waiting: true });
-      if (this.agentBusy) { this.agentBusy = false; store.commandFinished(this.id, 0); }
-    } else if (glyph && /[\u2800-\u28ff\u25d0-\u25d3\u25f4-\u25f7\u2722-\u273d\u00b7\u23fa]/.test(glyph)) {
+    // The rest of the title, past the agent's state glyph, names the tab. A bare product name says nothing the
+    // program's own name doesn't, so it is left out.
+    const words = title.replace(/^[\s\u2800-\u28ff\u25d0-\u25d3\u25f4-\u25f7\u2722-\u273d\u00b7\u23fa]+/, '').trim().slice(0, 80);
+    const named = words && !/^claude( code)?$/i.test(words) ? words : undefined;
+    const pane = store.panes[this.id] as TermPane | undefined;
+    if (pane?.kind === 'terminal' && pane.title !== named) store.patchPane(this.id, { title: named });
+    if (glyph !== '✳' && /[\u2800-\u28ff\u25d0-\u25d3\u25f4-\u25f7\u2722-\u273d\u00b7\u23fa]/.test(glyph)) {
       this.agentBusy = true;
+      window.clearTimeout(this.turnEnd);
       store.patchPane(this.id, { waiting: false });
+    } else if (glyph === '✳' || this.agentBusy) {
+      // Still, or a title with no mark after a turning one.
+      store.patchPane(this.id, { waiting: true });
+      if (!this.agentBusy) return;
+      this.agentBusy = false;
+      store.commandFinished(this.id, 0);
+      // Codex says in its title that it stopped to ask; the others say it only on the screen, a moment later.
+      const asked = /^\[ ?[!.] ?\] action required/i.test(title.trim());
+      window.clearTimeout(this.turnEnd);
+      this.turnEnd = window.setTimeout(() => { if (this.state === 'running') notice(this.id, asked || this.asking() ? 'asks' : 'done'); }, 500);
     }
+  }
+
+  /** The agent on screen is showing a numbered choice with its pointer on one row ("❯ 1. Yes"): a permission
+   *  prompt or a question, not the empty box it leaves when its turn is over. */
+  private asking() {
+    const buf = this.term.buffer.active;
+    // The last thirty rows with anything on them, and nothing from before this program started: a choice further
+    // up was answered long ago.
+    const top = Math.max(buf.baseY, buf.type === 'normal' && this.current && !this.current.out.isDisposed ? this.current.out.line : 0);
+    let left = 30;
+    for (let y = buf.baseY + this.term.rows - 1; y >= top && left > 0; y--) {
+      const row = buf.getLine(y)?.translateToString(true) ?? '';
+      if (/^\s*[❯›>]\s*\d+\.\s+\S/.test(row)) return true;
+      if (row.trim() || left < 30) left--;
+    }
+    return false;
   }
 
   private finishBlock(exit: number) {
@@ -462,6 +519,8 @@ export class TermSession {
     window.clearInterval(this.tick);
     useStore.getState().patchPane(this.id, { lastExit: exit });
     useStore.getState().commandFinished(this.id, exit);
+    window.clearTimeout(this.turnEnd);
+    notice(this.id, 'ended', { exit, ran: block.duration });
     this.emit('blocks');
   }
 
@@ -472,11 +531,11 @@ export class TermSession {
 
   // ---------- input ----------
 
-  run(text: string) {
+  run(text: string, opts?: { recordHistory?: boolean }) {
     // Sent as a paste, so the line is taken whole; an escape character in it could end the paste early.
     const cmd = text.replace(/\x1b/g, '');
     if (!cmd.trim()) return;
-    pushHistory(cmd.trim());
+    if (opts?.recordHistory !== false) pushHistory(cmd.trim());
     this.select(null);
     this.term.clearSelection();
     this.term.scrollToBottom();
@@ -528,6 +587,14 @@ export class TermSession {
     if (this.booted && !atPrompt) return; // the fallbacks only count before the first prompt
     this.booted = true;
     if (atPrompt) this.promptSeen = true;
+    const resume = this.resumeCmd;
+    this.resumeCmd = null;
+    if (resume) {
+      useStore.getState().patchPane(this.id, { resume: undefined });
+      if (atPrompt) this.run(resume, { recordHistory: false });
+      else api.pty.write(this.id, `${resume.replace(/\x1b/g, '')}\r`);
+      return;
+    }
     const text = this.early; const enter = this.earlyEnter;
     this.early = ''; this.earlyEnter = false;
     if (!text && !enter) return;
@@ -668,7 +735,7 @@ export class TermSession {
       const h = (end - start) * ch;
       el.style.transform = `translateY(${y}px)`;
       el.style.height = `${h}px`;
-      const pinned = y < 0 && y + h > ch * 2;
+      const pinned = useStore.getState().settings.pinHeaders && y < 0 && y + h > ch * 2;
       const head = el.firstElementChild as HTMLElement;
       head.style.transform = pinned ? `translateY(${-y}px)` : '';
       el.classList.toggle('is-pinned', pinned);

@@ -5,6 +5,15 @@ export interface Theme {
   text: string; dim: string; faint: string;
   accent: string; ok: string; err: string; info: string; violet: string; cyan: string;
   selection: string;
+  /** The glow on a running tab and an unsaved file. Left out, it is the usual cyan (blue on a light theme). */
+  neon?: string;
+  /** Bracket pairs in code take the theme's greys in place of the editor's own yellow, pink and blue. */
+  plainBrackets?: boolean;
+  /** The least contrast any terminal text may have with the ground (a ratio, as in WCAG). A program that prints in
+   *  colours chosen for a dark terminal (white, pale greys, pastels) has them darkened to meet it. */
+  contrast?: number;
+  /** `pixel`: the sky behind the terminals is drawn one-bit, in square points, crosses and rayed stars. */
+  sky?: 'pixel';
 }
 
 export const THEMES: Theme[] = [
@@ -24,6 +33,13 @@ export const THEMES: Theme[] = [
     text: '#D5DDD2', dim: '#8B9A92', faint: '#586861',
     accent: '#C5D07A', ok: '#8CC58A', err: '#E06C62', info: '#78AFCF', violet: '#B49AD6', cyan: '#6FC7B5',
     selection: '#2F4A40' },
+  // One-bit: white points and hairlines on true black, greys for everything in between. Red is the only colour,
+  // kept for what failed.
+  { id: 'horizon', name: 'Horizon', dark: true,
+    bg: '#000000', bgDeep: '#000000', surface: '#0A0A0B', surfaceHi: '#161618', line: '#202023',
+    text: '#EDEDEF', dim: '#9B9BA1', faint: '#5F5F66',
+    accent: '#FFFFFF', ok: '#C8C8CD', err: '#E0666B', info: '#D9D9DE', violet: '#FFFFFF', cyan: '#B2B2B9',
+    selection: '#36363C', neon: '#FFFFFF', plainBrackets: true, sky: 'pixel' },
   { id: 'vellum', name: 'Vellum', dark: false,
     bg: '#F7F7F3', bgDeep: '#ECECE6', surface: '#FFFFFF', surfaceHi: '#E2E3DC', line: '#D3D4CC',
     text: '#22273A', dim: '#5D6278', faint: '#9A9DAD',
@@ -47,15 +63,18 @@ export function applyTheme(t: Theme) {
     violet: t.violet, cyan: t.cyan, selection: t.selection,
   };
   for (const [k, v] of Object.entries(vars)) r.setProperty(`--${k}`, v);
-  r.setProperty('--neon', t.dark ? '#3FD8FF' : '#0A7BFF');
+  r.setProperty('--neon', t.neon ?? (t.dark ? '#3FD8FF' : '#0A7BFF'));
   document.documentElement.dataset.theme = t.dark ? 'dark' : 'light';
+  document.documentElement.dataset.themeId = t.id;
+  document.documentElement.dataset.sky = t.sky ?? '';
 }
 
 export function xtermTheme(t: Theme) {
   const up = (c: string) => mix(c, t.dark ? '#FFFFFF' : '#000000', 0.22);
   return {
     // Transparent: the window's own translucent background shows through the terminal.
-    background: '#00000000', foreground: t.text, cursor: t.accent, cursorAccent: t.bg,
+    // With a least contrast set, the ground's own colour is given (still fully clear), since that is what text is measured against.
+    background: t.contrast ? `${t.bg}00` : '#00000000', foreground: t.text, cursor: t.accent, cursorAccent: t.bg,
     selectionBackground: t.selection, selectionInactiveBackground: mix(t.selection, t.bg, 0.5),
     black: t.dark ? t.surfaceHi : t.text, red: t.err, green: t.ok, yellow: t.dark ? t.accent : '#9A6B00',
     blue: t.info, magenta: t.violet, cyan: t.cyan, white: t.dark ? t.text : t.dim,
@@ -112,6 +131,7 @@ export function monacoTheme(t: Theme) {
       'editorStickyScroll.background': t.bg, 'editorGutter.background': '#00000000',
       'editorError.foreground': t.err, 'editorWarning.foreground': t.dark ? t.accent : '#9A6B00', 'editorInfo.foreground': t.info,
       'editorLink.activeForeground': t.info, 'minimap.background': t.bg,
+      ...(t.plainBrackets ? { 'editorBracketHighlight.foreground1': t.text, 'editorBracketHighlight.foreground2': t.dim, 'editorBracketHighlight.foreground3': t.cyan, 'editorBracketHighlight.foreground4': t.text, 'editorBracketHighlight.foreground5': t.dim, 'editorBracketHighlight.foreground6': t.cyan } : {}),
     },
   };
 }

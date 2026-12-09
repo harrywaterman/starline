@@ -10,7 +10,7 @@ import { markBooted, reducedMotion, useEntering } from '../lib/motion';
 import { monoFont, refreshFiles, setMonacoTheme } from '../lib/monaco';
 import { richHooks } from '../lib/richMarkdown';
 import { bus, focusPane, paneHandles } from '../lib/panes';
-import { EditorPane as EditorPaneState, EDITORS, fileKey, focusedId, hiddenTerms, isMarkdown, liveEditors, openFiles, Pane, scrollSpeed, showing, shownTerms, Tab, tabGroups, TermPane, termLabel, useStore } from '../lib/store';
+import { EditorPane as EditorPaneState, EDITORS, fileKey, focusedId, hasClosedTabs, hiddenTerms, isMarkdown, liveEditors, openFiles, Pane, scrollSpeed, showing, shownTerms, Tab, tabGroups, TermPane, termLabel, useStore } from '../lib/store';
 import { allSessions, getSession } from '../lib/termSession';
 import { Landing, landing, onBlock, Over } from '../lib/movein';
 import { canTear, TEAR_EDGE, tearSpec, Torn } from '../lib/tearoff';
@@ -220,11 +220,15 @@ function TabStrip() {
       { id: 'tab', label: 'New Terminal Tab' },
       { id: 'right', label: 'New Terminal on the Right', enabled: !noTerms },
       { id: 'down', label: 'New Terminal Below', enabled: !noTerms },
+      null,
+      { id: 'reopen', label: 'Reopen Closed Tab', enabled: hasClosedTabs() },
       ...(noEditors ? [null, { id: 'editor', label: 'New Editor' }] : []),
     ] : [
       { id: 'note', label: 'New Note' },
       { id: 'editorRight', label: 'New Editor on the Right' },
       { id: 'editorDown', label: 'New Editor Below' },
+      null,
+      { id: 'reopen', label: 'Reopen Closed Tab', enabled: hasClosedTabs() },
       ...(noTerms ? [null, { id: 'tab', label: 'New Terminal' }] : []),
     ]);
     if (!pick) return;
@@ -235,6 +239,7 @@ function TabStrip() {
     else if (pick === 'editor') st.newEditor('right');
     else if (pick === 'editorRight' || pick === 'editorDown') st.newEditor(pick === 'editorRight' ? 'right' : 'bottom', pane);
     else if (pick === 'note') { if (pane) st.focusPane(pane); await runCommand('note.newInRepo'); return; }
+    else if (pick === 'reopen') { await runCommand('tab.reopen'); return; }
     focusFront();
   };
   return (
@@ -459,13 +464,28 @@ function TabBlock({ tab, ids, panes, leaving, n, front, focused, onScreen }: { t
   // Right-click: combine it with the tab in front, or give the terminal clicked a tab of its own.
   const onMenu = async (e: React.MouseEvent) => {
     e.preventDefault();
-    if (gone || !api.app.tabMenu) return;
+    if (gone || !api.app.menu) return;
     const seg = (e.target as HTMLElement).closest<HTMLElement>('.toptab')?.dataset.flip;
     const s = useStore.getState();
-    const pick = await api.app.tabMenu({ join: s.activeTab !== tab.id && tabGroups(s).some((t) => t.id === s.activeTab), part: shownTerms(s, tab).length > 1 });
+    const target = seg && shownTerms(s, tab).includes(seg) ? seg : tab.activePane;
+    const named = !!(s.panes[target] as TermPane | undefined)?.name;
+    // The page describes this menu (app:menu) rather than the main process, so changing it needs no relaunch.
+    const pick = await api.app.menu([
+      { id: 'rename', label: 'Rename Terminal…' },
+      ...(named ? [{ id: 'unname', label: 'Use Automatic Name' }] : []),
+      null,
+      { id: 'join', label: 'Combine with Current Tab', enabled: s.activeTab !== tab.id && tabGroups(s).some((t) => t.id === s.activeTab) },
+      { id: 'part', label: 'Move Terminal to Its Own Tab', enabled: shownTerms(s, tab).length > 1 },
+      null,
+      { id: 'reopen', label: 'Reopen Closed Tab', enabled: hasClosedTabs() },
+      { id: 'close', label: 'Close Tab' },
+    ]);
     const st = useStore.getState();
-    if (pick === 'join') st.joinTab(tab.id, st.activeTab);
+    if (pick === 'rename') { bus.emit('term.rename', target); return; }
+    if (pick === 'unname') st.patchPane(target, { name: undefined });
+    else if (pick === 'join') st.joinTab(tab.id, st.activeTab);
     else if (pick === 'part') st.moveTerm(seg && shownTerms(st, tab).includes(seg) ? seg : tab.activePane, null);
+    else if (pick === 'reopen') { await runCommand('tab.reopen'); return; }
     else if (pick === 'close') st.closeTab(tab.id);
     if (pick) focusFront();
   };
@@ -519,12 +539,29 @@ function TermSeg(props: SegProps & { pane: TermPane; finished: 'ok' | 'failed' |
   const failed = !p.running && !!p.lastExit;
   const close = () => { useStore.getState().closePane(p.id); focusFront(); };
   const lifted = useDocking()?.pane === p.id;
+  const [renaming, setRenaming] = useState(false);
+  const settled = useRef(false);
+  // Opened a beat later: whatever asked for it (the palette, the menu) puts the keyboard back on the terminal first.
+  useEffect(() => bus.on('term.rename', (id: string) => { if (id === p.id) window.setTimeout(() => { settled.current = false; setRenaming(true); }, 60); }), [p.id]);
+  // Enter, Escape or clicking away ends it once; the blur that follows Enter or Escape changes nothing.
+  const finish = (value: string | null) => {
+    if (settled.current) return;
+    settled.current = true;
+    setRenaming(false);
+    if (value !== null) useStore.getState().patchPane(p.id, { name: value.trim().slice(0, 80) || undefined });
+    focusFront();
+  };
   return (
     <div className={`toptab${lifted ? ' is-lifted' : ''}${running ? ' is-running' : ''}${finished ? ` is-finished is-${finished}` : ''}${segClass(props, entering)}`} style={{ flexGrow: weight }} title={`${l.dir} ${l.app}`} data-flip={p.id}
       onAnimationEnd={entered}
       onAuxClick={(e) => { if (e.button === 1) close(); }}>
       <span className={`tab-mark${running ? ' is-running' : finished === 'ok' ? ' is-ok' : failed || finished === 'failed' ? ' is-failed' : ''}`} />
-      <span className="toptab-text is-path"><span className="top-dir">{l.dir ? `${l.dir} ` : ''}</span><span className="top-app">{l.app}</span></span>
+      {renaming
+        ? <input className="toptab-rename" autoFocus defaultValue={p.name ?? ''} placeholder={termLabel({ ...p, name: undefined }).app} spellCheck={false}
+            onMouseDown={(e) => e.stopPropagation()} onClick={(e) => e.stopPropagation()} onFocus={(e) => e.currentTarget.select()}
+            onKeyDown={(e) => { e.stopPropagation(); if (e.key === 'Enter') finish(e.currentTarget.value); else if (e.key === 'Escape') finish(null); }}
+            onBlur={(e) => finish(e.currentTarget.value)} />
+        : <span className="toptab-text is-path"><span className="top-dir">{l.dir ? `${l.dir} ` : ''}</span><span className="top-app">{l.app}</span></span>}
       <button className="toptab-close" {...tip('Close terminal', active ? 'pane.close' : undefined)} onMouseDown={(e) => e.stopPropagation()} onClick={close}><Icon name="x" size={11} /></button>
     </div>
   );
@@ -557,6 +594,18 @@ function FileTab({ pane, path, temp, dirty, hint, active, shown, leaving }: { pa
   const lang = icon !== 'graph' && icon !== 'file';
   const onMenu = async (e: React.MouseEvent) => {
     e.preventDefault();
+    if (api.app.menu) {
+      const pick = await api.app.menu([
+        { id: 'newFile', label: 'New File' },
+        null,
+        { id: 'reopen', label: 'Reopen Closed Tab', enabled: hasClosedTabs() },
+        { id: 'close', label: 'Close' },
+      ]);
+      if (pick === 'newFile') newFileBeside(path);
+      else if (pick === 'reopen') await runCommand('tab.reopen');
+      else if (pick === 'close') close();
+      return;
+    }
     if ((await api.fs.headerMenu()) === 'newFile') newFileBeside(path);
   };
   // The other editor's stretch of the row under a point, if any.

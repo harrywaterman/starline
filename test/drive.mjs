@@ -28,6 +28,17 @@ const app = await electron.launch({
   ...(process.env.APP ? { executablePath: process.env.APP, args: [] } : { args: ['.'] }), cwd: root,
   env: { ...process.env, ASTROLABE_CONFIG_DIR: cfg, ASTROLABE_TEST: process.env.FOCUSED ? 'focused' : 'background', HISTFILE: path.join(cfg, 'hist'), ASTROLABE_START_DIR: work },
 });
+// Out of your way: unless FOCUSED is set, the test app has no Dock icon (so launching it does not take the keyboard
+// from the app you are in) and every window it opens is put as far off screen as macOS allows (it keeps a sliver on) and made clear and
+// click-through, so the sliver cannot be seen or hit. Screenshots are taken from the page and come out as usual.
+if (!process.env.FOCUSED) {
+  await app.evaluate(({ app, BrowserWindow }) => {
+    app.dock?.hide();
+    const away = (win) => { try { const [w, h] = win.getSize(); win.setBounds({ x: -20000, y: -20000, width: w, height: h }); win.setOpacity(0); win.setIgnoreMouseEvents(true); win.setHasShadow(false); } catch {} };
+    BrowserWindow.getAllWindows().forEach(away);
+    app.on('browser-window-created', (_e, win) => { away(win); win.once('ready-to-show', () => away(win)); win.on('show', () => away(win)); });
+  });
+}
 const page = await app.firstWindow();
 const logs = [];
 page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') logs.push(`[${m.type()}] ${m.text().slice(0, 300)}`); });

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, protocol, net, screen, session, shell, clipboard, systemPreferences, WebContents } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, protocol, net, screen, session, shell, clipboard, systemPreferences, WebContents } from 'electron';
 import * as pty from 'node-pty';
 import { spawn, execFile, ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -7,6 +7,7 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { detectAgentResumes } from './agents';
 import { installZshIntegration, shellEnv, stripSessionMarkers } from './shell';
 
 // Before anything is spawned: never carry a launching agent session's markers into this app's children.
@@ -136,7 +137,7 @@ function relaunch(beforeOpen = '') {
     const script = `while kill -0 ${process.pid} 2>/dev/null; do sleep 0.1; done; ${beforeOpen}${scripted ? 'true' : `open ${q(bundle)}`}`;
     spawn('/bin/sh', ['-c', script], { detached: true, stdio: 'ignore' }).unref();
   } else if (!scripted) app.relaunch();
-  setTimeout(() => app.quit(), 200);
+  setTimeout(() => { quitAgreed = true; app.quit(); }, 200);
 }
 async function installUpdate(win: BrowserWindow | null, running: number): Promise<{ ok: boolean; detail?: string }> {
   const stamp = buildStamp();
@@ -148,11 +149,13 @@ async function installUpdate(win: BrowserWindow | null, running: number): Promis
   let restart = need.main || need.pack;
   if (restart && running > 0 && !process.env.ASTROLABE_TEST) {
     // A relaunch ends whatever the terminals are running, so it is never a surprise.
+    const resumable = detectAgentResumes(sessions).size;
+    const resumeNote = resumable > 0 ? ` ${resumable === 1 ? 'Your agent chat will resume when Astrolabe reopens.' : `Your ${resumable} agent chats will resume when Astrolabe reopens.`}` : '';
     const buttons = need.ui ? ['Relaunch', 'Reload Window Only', 'Cancel'] : ['Relaunch', 'Cancel'];
     const opts: Electron.MessageBoxOptions = {
       type: 'question', buttons, defaultId: 0, cancelId: buttons.length - 1,
       message: 'This update needs Astrolabe to relaunch.',
-      detail: `More than the interface has changed, and relaunching ends the ${running === 1 ? 'command' : `${running} commands`} running in your terminals.${need.ui ? ' Reloading the window alone keeps them running and brings in the changes to the interface.' : ''}`,
+      detail: `More than the interface has changed, and relaunching ends the ${running === 1 ? 'command' : `${running} commands`} running in your terminals.${resumeNote}${need.ui ? ' Reloading the window alone keeps them running and brings in the changes to the interface.' : ''}`,
     };
     const choice = buttons[(win ? await dialog.showMessageBox(win, opts) : await dialog.showMessageBox(opts)).response];
     if (choice === 'Cancel') return stay({ ok: true, detail: 'Not updated' });
@@ -360,6 +363,83 @@ function pageBooted(wc: WebContents) {
 
 function killSessionsFor(wc: WebContents) {
   for (const [id, s] of sessions) if (s.wc === wc) { try { s.proc.kill(); } catch {} sessions.delete(id); }
+}
+
+/** Snapshots any running agent chats (Claude Code, Codex) into state.json before their shells close,
+ *  so the next launch resumes each chat in its own tab. */
+function saveAgentResumes(wc?: WebContents) {
+  const list = [...sessions].filter(([, s]) => !wc || s.wc === wc);
+  if (!list.length) return 0;
+  const state = readJson<Record<string, any>>(STATE_FILE, {});
+  const panes = state?.session?.panes;
+  if (!panes || typeof panes !== 'object') return 0;
+  const found = detectAgentResumes(list);
+  let touched = false;
+  for (const [id] of list) {
+    const pane = panes[id];
+    if (!pane || pane.kind !== 'terminal') continue;
+    const hit = found.get(id);
+    if (hit) {
+      pane.resume = hit.command;
+      if (hit.cwd) pane.cwd = hit.cwd;
+      touched = true;
+    } else if ('resume' in pane) {
+      delete pane.resume;
+      touched = true;
+    }
+  }
+  if (touched) writeJson(STATE_FILE, state);
+  return found.size;
+}
+
+// ---------- notifications ----------
+// A terminal that wants you while its window is not in front says so with a banner (src/lib/notices.ts decides
+// what; whether the window is in front is decided here, where it is known). One banner a terminal: a newer one takes the older one's place. A click brings the window forward and
+// tells its page which terminal to show. The Dock icon counts the banners not yet answered; coming back to a window
+// takes its banners down.
+const notices = new Map<string, { n: Notification; wc: WebContents }>();
+/** What a scripted run would have shown: nothing is put on screen while a test runs, unless it asks for the real thing. */
+const testNotices: { pane: string; title: string; body: string }[] = ((globalThis as any).__astrolabeNotices = []);
+/** The window is the one you are in. A scripted run's window never is, so the run says when to count it so. */
+const inFront = (win: BrowserWindow | null) => (process.env.ASTROLABE_TEST ? !!(globalThis as any).__astrolabeFront : !!win && win.isFocused());
+function countNotices() { try { app.dock?.setBadge(notices.size ? String(notices.size) : ''); } catch {} }
+function dropNotices(match: (key: string, wc: WebContents) => boolean) {
+  for (const [key, it] of notices) {
+    if (!match(key, it.wc)) continue;
+    notices.delete(key);
+    try { it.n.close(); } catch {}
+  }
+  countNotices();
+}
+function showNotice(wc: WebContents, o: { pane: string; title: string; body: string }) {
+  if (typeof o?.pane !== 'string' || typeof o.title !== 'string' || !isAppPage(wc.getURL())) return;
+  if (inFront(BrowserWindow.fromWebContents(wc))) return;
+  const key = `${wc.id}:${o.pane}`;
+  const title = o.title.slice(0, 120); const body = String(o.body ?? '').slice(0, 400);
+  if (process.env.ASTROLABE_TEST) {
+    testNotices.push({ pane: o.pane, title, body });
+    if (process.env.ASTROLABE_TEST_NOTICES !== 'show') return;
+  }
+  if (!Notification.isSupported()) return;
+  dropNotices((k) => k === key);
+  const n = new Notification({ title, body });
+  const gone = () => { if (notices.get(key)?.n === n) { notices.delete(key); countNotices(); } };
+  n.on('click', () => {
+    gone();
+    if (wc.isDestroyed()) return;
+    const win = BrowserWindow.fromWebContents(wc);
+    if (!win || win.isDestroyed()) return;
+    if (win.isMinimized()) win.restore();
+    win.show(); win.focus(); app.focus({ steal: true });
+    wc.send('notice:open', o.pane);
+  });
+  n.on('close', gone);
+  // macOS refuses a copy it has not been allowed to notify from (or one with no signature of its own): the Dock
+  // icon still counts it and hops once, and the page says why there was no banner.
+  n.on('failed', (_e, error) => { if (process.env.ASTROLABE_TEST) testNotices.push({ pane: o.pane, title: 'failed', body: String(error) }); try { app.dock?.bounce('informational'); } catch {} if (!wc.isDestroyed()) wc.send('notice:failed', String(error)); });
+  notices.set(key, { n, wc });
+  countNotices();
+  n.show();
 }
 
 // ---------- tabs taken out of a window ----------
@@ -714,6 +794,34 @@ async function searchProject(wc: WebContents, opts: { root: string; query: strin
 
 // Windows fade in when they open and out when they close, unless macOS is set to reduce motion or the app is quitting.
 let quitting = false;
+// Quitting ends every terminal and whatever runs in them, so ⌘Q (or Quit from the menu or the Dock) asks first. It
+// does not ask again once agreed to, nor when the app quits for a reason that has already been settled: a relaunch
+// for an update (which has its own dialog) or the last window closing.
+let quitAgreed = false;
+let askingQuit = false;
+function agreeToQuit() {
+  if (quitAgreed) return true;
+  if (askingQuit) return false; // ⌘Q again while the question is up
+  if (process.env.ASTROLABE_TEST) {
+    // Nothing can click a native dialog in a scripted run: it quits unasked unless it sets the answer to "cancel".
+    if (process.env.ASTROLABE_TEST_QUIT !== 'cancel') return true;
+    process.env.ASTROLABE_TEST_QUIT_ASKED = String(Number(process.env.ASTROLABE_TEST_QUIT_ASKED ?? 0) + 1);
+    return false;
+  }
+  const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows().find((w) => !w.isDestroyed() && w.isVisible()) ?? null;
+  const n = sessions.size;
+  const resumable = n > 0 ? detectAgentResumes(sessions).size : 0;
+  const resumeNote = resumable > 0 ? ` ${resumable === 1 ? 'Your agent chat will resume next time.' : `Your ${resumable} agent chats will resume next time.`}` : '';
+  const opts: Electron.MessageBoxSyncOptions = {
+    type: 'question', buttons: ['Quit', 'Cancel'], defaultId: 0, cancelId: 1, message: 'Quit Astrolabe?',
+    detail: n === 0 ? undefined : `${n === 1 ? 'Your terminal closes' : `Your ${n} terminals close`}, and anything running in ${n === 1 ? 'it' : 'them'} ends.${resumeNote}`,
+  };
+  askingQuit = true;
+  let choice = 1;
+  try { choice = win ? dialog.showMessageBoxSync(win, opts) : dialog.showMessageBoxSync(opts); } finally { askingQuit = false; }
+  quitAgreed = choice === 0;
+  return quitAgreed;
+}
 /** The pages of windows opened beside another one: they start empty instead of reopening the last session. */
 const fresh = new Set<number>();
 const fadingOut = new WeakSet<BrowserWindow>();
@@ -776,13 +884,15 @@ function createWindow(from?: { bounds: Electron.Rectangle; handoff: Record<strin
       const n = unsaved.get(wc.id) ?? 0;
       if (n > 0 && !process.env.ASTROLABE_TEST) {
         const choice = dialog.showMessageBoxSync(win, { type: 'warning', message: n === 1 ? 'One file has unsaved changes.' : `${n} files have unsaved changes.`, detail: 'Closing now discards them.', buttons: ['Keep Editing', 'Discard and Close'], defaultId: 0, cancelId: 0 });
-        if (choice === 0) { ev.preventDefault(); return; }
+        if (choice === 0) { quitAgreed = false; ev.preventDefault(); return; }
       }
       // Fade out first, then close for real (the second pass skips straight to the cleanup below).
       fadingOut.add(win);
       if (animateWindows() && win.isVisible() && !win.isFullScreen()) { ev.preventDefault(); fadeWindow(win, 0, 150, () => win.close()); return; }
     }
     unsaved.delete(wc.id);
+    dropNotices((_key, from) => from === wc);
+    const isFresh = fresh.has(wc.id);
     fresh.delete(wc.id);
     dropGhost(wc.id);
     leaveHover(wc.id);
@@ -790,8 +900,10 @@ function createWindow(from?: { bounds: Electron.Rectangle; handoff: Record<strin
     shots.delete(wc.id);
     const s = readJson<Record<string, unknown>>(STATE_FILE, {});
     writeJson(STATE_FILE, { ...s, bounds: win.getBounds() });
+    if (!quitting && !isFresh) saveAgentResumes(wc);
     killSessionsFor(wc);
   });
+  win.on('focus', () => dropNotices((_key, from) => from === wc));
   win.on('enter-full-screen', () => wc.send('win:fullscreen', true));
   win.on('leave-full-screen', () => wc.send('win:fullscreen', false));
   wc.setWindowOpenHandler(({ url }) => { if (/^https?:/.test(url)) shell.openExternal(url); return { action: 'deny' }; });
@@ -818,6 +930,7 @@ function buildMenu() {
       { label: 'New Note', accelerator: 'CmdOrCtrl+N', click: send('note.newInRepo') },
       { label: 'New Window', accelerator: 'Shift+CmdOrCtrl+N', click: () => createWindow() },
       { label: 'New Tab', click: send('tab.new') },
+      { label: 'Reopen Closed Tab', click: send('tab.reopen') },
       { type: 'separator' },
       { label: 'Open File…', click: send('palette.files') },
       { label: 'Save', click: send('editor.save') },
@@ -1056,7 +1169,9 @@ function registerIpc() {
   ipcMain.on('app:shot', (e) => { e.returnValue = shots.has(e.sender.id) ? e.sender.id : 0; });
   ipcMain.on('app:booted', (e) => pageBooted(e.sender));
   ipcMain.on('app:bootFailed', (e) => bootWaiters.get(e.sender.id)?.(false));
+  ipcMain.on('app:reload', (e) => { const w = BrowserWindow.fromWebContents(e.sender); if (w) void reloadWindow(w); });
   ipcMain.on('app:unsavedCount', (e, n: number) => { unsaved.set(e.sender.id, n); });
+  ipcMain.on('notice:show', (e, o) => showNotice(e.sender, o));
   ipcMain.handle('dialog:pickFiles', async (e, defaultPath?: string) => {
     const win = BrowserWindow.fromWebContents(e.sender);
     const opts: Electron.OpenDialogOptions = { title: 'Attach files', buttonLabel: 'Attach', defaultPath, properties: ['openFile', 'openDirectory', 'multiSelections'] };
@@ -1149,7 +1264,7 @@ function registerIpc() {
   ipcMain.handle('settings:load', () => readJson<Record<string, unknown>>(SETTINGS_FILE, {}));
   ipcMain.handle('settings:save', (_e, data) => { writeJson(SETTINGS_FILE, data); return true; });
   ipcMain.handle('state:load', (e) => { const state = readJson<Record<string, unknown>>(STATE_FILE, {}); return fresh.has(e.sender.id) ? { ...state, session: null } : state; });
-  ipcMain.handle('state:save', (_e, data) => { writeJson(STATE_FILE, { ...readJson<Record<string, unknown>>(STATE_FILE, {}), ...data }); return true; });
+  ipcMain.handle('state:save', (_e, data) => { if (quitting) return false; writeJson(STATE_FILE, { ...readJson<Record<string, unknown>>(STATE_FILE, {}), ...data }); return true; });
   ipcMain.on('app:zoom', (e, factor: number) => { e.sender.setZoomFactor(Math.min(2, Math.max(0.5, factor))); });
   ipcMain.on('app:openExternal', (_e, url: string) => { if (/^(https?|mailto):/.test(url)) shell.openExternal(url); });
   ipcMain.on('app:reveal', (_e, file: string) => shell.showItemInFolder(file));
@@ -1259,5 +1374,8 @@ app.on('browser-window-focus', () => setAppActive(true));
 app.on('browser-window-blur', () => { setTimeout(() => { if (!BrowserWindow.getFocusedWindow()) setAppActive(false); }, 60); });
 app.on('browser-window-created', (_e, w) => { w.webContents.on('did-finish-load', () => w.webContents.send('win:focus', appActive)); });
 
-app.on('window-all-closed', () => { app.quit(); });
-app.on('before-quit', () => { quitting = true; for (const s of sessions.values()) { try { s.proc.kill(); } catch {} } });
+app.on('window-all-closed', () => { quitAgreed = true; app.quit(); });
+app.on('before-quit', (ev) => {
+  if (!agreeToQuit()) { ev.preventDefault(); return; }
+  saveAgentResumes();
+  quitting = true; for (const s of sessions.values()) { try { s.proc.kill(); } catch {} } });

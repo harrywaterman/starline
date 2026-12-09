@@ -23,7 +23,7 @@ export function TerminalPane({ pane, active }: { pane: TermPane; active: boolean
   // One session and one input editor per pane, for the pane's whole life.
   useEffect(() => {
     // A terminal moved here from another tab is the same terminal: its screen and its shell come with it.
-    const session = takeParked(pane.id) ?? new TermSession(pane.id, pane.startCwd);
+    const session = takeParked(pane.id) ?? new TermSession(pane.id, pane.startCwd, pane.resume);
     moving.delete(pane.id);
     sessionRef.current = session;
     session.mount(areaRef.current!);

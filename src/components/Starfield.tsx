@@ -1,4 +1,6 @@
 import { useEffect, useRef } from 'react';
+import { bus } from '../lib/panes';
+import { useStore } from '../lib/store';
 
 // A sky you barely notice: a great many faint, irregular specks rather than a few bright dots.
 // Each star is a tiny ragged cluster of single device pixels, most of them close to invisible,
@@ -26,7 +28,47 @@ function makeNoise(rand: () => number, gx: number, gy: number) {
 
 const TINTS: [number, number, number][] = [[205, 222, 255], [255, 255, 255], [232, 240, 255], [255, 238, 214]];
 
+/** The one-bit sky (a theme's `sky: 'pixel'`): everything is whole squares of one size, white, with no haze. Square
+ *  points, small crosses, a few stars with eight rays, and one row of rayed stars running off towards a far point. */
+function paintPixel(canvas: HTMLCanvasElement) {
+  const dpr = Math.max(1, window.devicePixelRatio || 1);
+  const cssW = canvas.clientWidth; const cssH = canvas.clientHeight;
+  if (cssW < 10 || cssH < 10) return;
+  const W = Math.round(cssW * dpr); const H = Math.round(cssH * dpr);
+  canvas.width = W; canvas.height = H;
+  const ctx = canvas.getContext('2d')!;
+  ctx.clearRect(0, 0, W, H);
+  const c = Math.max(2, Math.round(1.5 * dpr));         // one square of the drawing, in device pixels
+  const cols = Math.floor(W / c); const rows = Math.floor(H / c);
+  const rand = rng(1610);
+  const dot = (x: number, y: number, a: number) => { ctx.fillStyle = `rgba(255,255,255,${a.toFixed(3)})`; ctx.fillRect(Math.round(x) * c, Math.round(y) * c, c, c); };
+  /** A star with rays: `arm` squares along the axes, shorter and broken on the diagonals. */
+  const star = (x: number, y: number, arm: number, a: number) => {
+    dot(x, y, a);
+    if (arm >= 5) { dot(x + 1, y, a); dot(x, y + 1, a); dot(x + 1, y + 1, a); dot(x - 1, y, a); dot(x, y - 1, a); }
+    for (let k = 1; k <= arm; k++) { dot(x + k, y, a); dot(x - k, y, a); dot(x, y + k, a); dot(x, y - k, a); }
+    const diag = Math.floor(arm * 0.55);
+    for (let k = 2; k <= diag; k++) { dot(x + k, y + k, a * 0.8); dot(x - k, y - k, a * 0.8); dot(x + k, y - k, a * 0.8); dot(x - k, y + k, a * 0.8); }
+  };
+  // Points: most of them faint.
+  const points = Math.round((cssW * cssH) / 1400);
+  for (let i = 0; i < points; i++) dot(rand() * cols, rand() * rows, 0.05 + Math.pow(rand(), 4) * 0.4);
+  // Small crosses, and here and there a rayed star.
+  const crosses = Math.round((cssW * cssH) / 26000);
+  for (let i = 0; i < crosses; i++) star(rand() * cols, rand() * rows, 1, 0.1 + rand() * 0.22);
+  const rayed = Math.max(1, Math.round((cssW * cssH) / 260000));
+  for (let i = 0; i < rayed; i++) star(rand() * cols, rand() * rows, 3 + Math.floor(rand() * 4), 0.2 + rand() * 0.18);
+  // The row: from large and near at the upper right (output keeps to the left, so it is clear there most of the time),
+  // each star smaller and closer to the last, to nothing.
+  let x = cols * 0.93; let y = rows * 0.17; let arm = Math.min(16, Math.floor(rows / 9)); let step = cols * 0.11;
+  while (arm >= 1 && x > cols * 0.4) {
+    star(x, y, arm, 0.42);
+    x -= step; y += step * 0.52; arm = Math.floor(arm * 0.62); step *= 0.64;
+  }
+}
+
 function paint(canvas: HTMLCanvasElement) {
+  if (document.documentElement.dataset.sky === 'pixel') { paintPixel(canvas); return; }
   const dpr = Math.max(1, window.devicePixelRatio || 1);
   const cssW = canvas.clientWidth; const cssH = canvas.clientHeight;
   if (cssW < 10 || cssH < 10) return;
@@ -73,6 +115,10 @@ function paint(canvas: HTMLCanvasElement) {
 
 export function Starfield() {
   const ref = useRef<HTMLCanvasElement>(null);
+  // A theme can change the kind of sky, so it is drawn again when the theme changes or one is being tried on.
+  const theme = useStore((s) => s.settings.theme);
+  useEffect(() => { if (ref.current) paint(ref.current); }, [theme]);
+  useEffect(() => bus.on('theme.preview', () => { if (ref.current) paint(ref.current); }), []);
   useEffect(() => {
     const canvas = ref.current!;
     let timer: number | undefined;

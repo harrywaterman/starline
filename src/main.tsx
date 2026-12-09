@@ -17,6 +17,7 @@ import { api, loadAppInfo } from './lib/api';
 import { carried, loadHandoff, markLive, resumed } from './lib/handoff';
 import { applyHeadingFont, applyNotesFont, loadGoogleFont } from './lib/fonts';
 import { useStore } from './lib/store';
+import { wireNotices } from './lib/notices';
 import './lib/untitled'; // empty untitled notes are cleared away once you are off them
 
 // xterm's GPU renderer builds its font string with a leading space, which this
@@ -38,6 +39,7 @@ async function boot() {
     document.fonts.load('400 13px "Symbols Nerd Font Mono"', '\ue0b0'),
   ]).catch(() => {});
   await useStore.getState().init();
+  wireNotices();
   // Saved Google Fonts: wait briefly so the first paint uses them, but never hold the app up offline.
   const { fontFamily, notesFont, headingFont } = useStore.getState().settings;
   const wanted = [fontFamily, notesFont, headingFont].filter(Boolean).map((f) => loadGoogleFont(f));

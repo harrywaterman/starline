@@ -12,10 +12,10 @@
     "typecheck": "tsc --noEmit",
     "start": "electron .",
     "dev": "npm run build:main && (vite & sleep 2 && ASTROLABE_DEV_URL=http://localhost:5173 electron .)",
-    "package": "npm run build && electron-packager . Astrolabe --platform=darwin --arch=arm64 --out=release --overwrite --no-asar --icon=build/icon.icns --app-bundle-id=dev.astrolabe.app --ignore='^/(src|electron|release|test|scripts|build|\\.gitignore|tsconfig.*|vite\\.config\\.ts|index\\.html|README\\.md)' --prune=true",
+    "package": "npm run build && electron-packager . Astrolabe --platform=darwin --arch=arm64 --out=release --overwrite --no-asar --icon=build/icon.icns --app-bundle-id=dev.astrolabe.app --ignore='^/(src|electron|release|test|scripts|build|\\.gitignore|tsconfig.*|vite\\.config\\.ts|index\\.html|README\\.md)' --prune=true && codesign --force --deep --sign \"$(security find-certificate -c 'Astrolabe Local Signing' >/dev/null 2>&1 && echo 'Astrolabe Local Signing' || echo -)\" release/Astrolabe-darwin-arm64/Astrolabe.app",
     "postinstall": "chmod +x node_modules/node-pty/prebuilds/darwin-*/spawn-helper 2>/dev/null || true",
     "test:drive": "npm run build && node test/drive.mjs",
-    "icon": "python3 scripts/icon_svg.py && node scripts/make-icon.mjs",
+    "icon": "node scripts/icon/bake.mjs",
     "install-app": "npm run package && rm -rf /Applications/Astrolabe.app && ditto release/Astrolabe-darwin-arm64/Astrolabe.app /Applications/Astrolabe.app && rm -rf release"
   },
   "dependencies": {

@@ -65,6 +65,20 @@ export function findSplit(node: LayoutNode, id: string): Extract<LayoutNode, { t
   return findSplit(node.a, id) ?? findSplit(node.b, id);
 }
 
+/** Copies a tree with fresh pane and split ids, keeping directions and ratios. */
+export function cloneLayout(node: LayoutNode, mapLeaf: (pane: string) => string, newId: () => string): LayoutNode {
+  if (node.type === 'leaf') return { type: 'leaf', pane: mapLeaf(node.pane) };
+  return { type: 'split', id: newId(), dir: node.dir, ratio: node.ratio, a: cloneLayout(node.a, mapLeaf, newId), b: cloneLayout(node.b, mapLeaf, newId) };
+}
+
+/** Where a leaf sits inside its parent split: which side it was on, its sibling leaves, and the split's ratio. */
+export function findParentSplit(node: LayoutNode, pane: string): { edge: Edge; near: string[]; ratio: number } | null {
+  if (node.type === 'leaf') return null;
+  if (node.a.type === 'leaf' && node.a.pane === pane) return { edge: node.dir === 'row' ? 'left' : 'top', near: leaves(node.b), ratio: node.ratio };
+  if (node.b.type === 'leaf' && node.b.pane === pane) return { edge: node.dir === 'row' ? 'right' : 'bottom', near: leaves(node.a), ratio: node.ratio };
+  return findParentSplit(node.a, pane) ?? findParentSplit(node.b, pane);
+}
+
 /** Each pane under a node, with the share of the node's width and height it takes. */
 export function leafShares(node: LayoutNode, fw = 1, fh = 1, out: { pane: string; fw: number; fh: number }[] = []) {
   if (node.type === 'leaf') { out.push({ pane: node.pane, fw, fh }); return out; }

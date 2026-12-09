@@ -224,7 +224,7 @@ export async function trashEntries(paths: string[]) {
     for (const p of Object.values(S().panes)) {
       if (p.kind !== 'editor') continue;
       for (const f of p.files) {
-        if ((f.path === path || f.path.startsWith(path + '/')) && !S().dirty[f.path]) { S().closeFile(p.id, f.path); releaseFile(f.path); }
+        if ((f.path === path || f.path.startsWith(path + '/')) && !S().dirty[f.path]) { S().closeFile(p.id, f.path, { remember: false }); releaseFile(f.path); }
       }
     }
   }
@@ -307,6 +307,16 @@ export async function updateApp() {
   else useStore.setState({ toast: null }); // updated: nothing to say, and "Updating…" should not linger
 }
 
+/** Reloads Astrolabe in place (keeping shells and unsaved edits). If the source folder has newer changes,
+ *  builds and applies them as well, matching the update notice's Reload button. */
+async function reloadAstrolabe() {
+  bus.emit('fs.changed');
+  const status = await api.app.checkUpdate();
+  if (status === 'reload' || status === 'relaunch' || status === 'busy') { await updateApp(); return; }
+  if (api.app.reload) api.app.reload();
+  else S().showToast('Press ⌥⌘R to reload in place, or relaunch Astrolabe once to reload from the palette', 6000);
+}
+
 /** The first terminal hidden since the window opened gets a note at the top of the window naming the key that
  *  brings it back; after that the chip in the corner is reminder enough. A reload in place does not start it over. */
 let hinted: boolean | undefined;
@@ -329,7 +339,11 @@ export const commands: Command[] = [
     S().openFile(res.path, { line: 1, end: true, blank: res.text }, { keep: true });
     bus.emit('fs.changed');
   } },
-  { id: 'tab.new', title: 'New terminal tab', keys: ['cmd+t', 'cmd+shift+t'], run: () => { S().newTab(); refocus(); } },
+  { id: 'tab.new', title: 'New terminal tab', keys: ['cmd+t'], run: () => { S().newTab(); refocus(); } },
+  { id: 'tab.reopen', title: 'Reopen closed tab', keys: ['cmd+shift+t'], run: async () => {
+    if (await S().reopenTab()) refocus();
+    else S().showToast('No closed tab to reopen');
+  } },
   { id: 'tab.close', title: 'Close tab (this file, or this tab with all its terminals)', keys: ['cmd+shift+w'], run: () => {
     const e = editor();
     if (e?.active) closeFileTab(e.id, e.active);
@@ -421,9 +435,13 @@ export const commands: Command[] = [
   { id: 'editor.uploadImages', title: 'Upload the pictures in this note', when: () => !!editor()?.active && isMarkdown(editor()!.active!), run: () => { void uploadNoteImages(editor()!.active!); } },
   { id: 'editor.save', title: 'Save file', keys: ['cmd+s'], when: () => !!editor()?.active, run: async () => { const e = editor()!; if (await saveFile(e.active!)) S().showToast('Saved'); } },
   { id: 'editor.toggleCaret', title: 'Turn smooth caret on or off', run: () => { S().updateSettings({ smoothCaret: !S().settings.smoothCaret }); S().showToast(S().settings.smoothCaret ? 'Smooth caret on' : 'Smooth caret off'); } },
+  { id: 'term.rename', title: 'Rename terminal', when: () => !!term(), run: () => { const p = term(); if (p) bus.emit('term.rename', p.id); } },
+  { id: 'term.togglePinHeaders', title: 'Turn pinned command header on or off', run: () => { S().updateSettings({ pinHeaders: !S().settings.pinHeaders }); S().showToast(S().settings.pinHeaders ? 'Command header pins while scrolling' : 'Command header stays with its block'); } },
   { id: 'editor.toggleRendered', title: 'Switch Markdown between rendered and raw', keys: ['cmd+shift+r', 'cmd+shift+v'], when: () => !!editor()?.active && isMarkdown(editor()!.active!), run: () => { const e = editor()!; S().toggleRendered(e.id, e.active!); refocus(); } },
   // No key of its own: the notice at the top of the window (UpdateNotice in App.tsx) offers it whenever the source folder has changed.
+  { id: 'app.toggleNotifications', title: 'Turn notifications on or off', run: () => { S().updateSettings({ notifications: !S().settings.notifications }); S().showToast(S().settings.notifications ? 'Notifies you when a terminal wants you and Astrolabe is not in front' : 'Notifications are off'); } },
   { id: 'app.update', title: 'Update Astrolabe from its source folder', run: () => { void updateApp(); } },
+  { id: 'app.reload', title: 'Reload Astrolabe', keys: ['alt+cmd+r'], run: () => { void reloadAstrolabe(); } },
   { id: 'view.zoomIn', title: 'Zoom in', keys: ['cmd+='], run: () => zoom(0.1) },
   { id: 'view.zoomOut', title: 'Zoom out', keys: ['cmd+-'], run: () => zoom(-0.1) },
   { id: 'view.zoomReset', title: 'Reset zoom', keys: ['cmd+0'], run: () => zoom(null) },
@@ -506,7 +524,6 @@ const OTHER_KEYS: [title: string, keys: string][] = [
   ['Raw Markdown: outline of headings', '⇧⌘O'],
   ['Open a file path or a link', '⌘ click'],
   ['Navigator: open a file to the side', '⌥ click'],
-  ['Reload the window where it stands', '⌥⌘R'],
 ];
 /** Every hotkey, for the list the navigator's keyboard button opens. A row that is a command has its `id`. */
 export function hotkeys(): { id?: string; title: string; keys: string }[] {

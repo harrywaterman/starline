@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { basename, dirname } from '../lib/api';
 import { closeFileTab, createEntry, noteLink, pickAndAttach, renameEntry } from '../lib/commands';
 import { count, Counts, plain } from '../lib/counts';
@@ -175,8 +175,10 @@ export function EditorPane({ pane, active }: { pane: EditorPaneState; active: bo
   };
   // The graph of notes, and an editor with no file in it, are not text: the keyboard goes to their own box.
   const graph = isGraph(pane.active) ? pane.active : null;
+  // A picture is looked at, not edited: it is shown as itself in place of the text editor.
+  const picture = !graph && isPicture(pane.active) ? pane.active : null;
   const other = useRef(false);
-  other.current = !!graph || !pane.active;
+  other.current = !!graph || !!picture || !pane.active;
   const focusNow = () => {
     if (other.current) { hostRef.current?.parentElement?.querySelector<HTMLElement>('.graph-find, .editor-empty input')?.focus(); return; }
     if (renderedRef.current && document.activeElement?.classList.contains('rich-title') && richRef.current?.parentElement?.contains(document.activeElement)) return; // the title is being edited
@@ -241,7 +243,7 @@ export function EditorPane({ pane, active }: { pane: EditorPaneState; active: bo
   useEffect(() => {
     const editor = editorRef.current;
     if (!editor || !pane.active) return;
-    if (isGraph(pane.active)) {
+    if (isGraph(pane.active) || isPicture(pane.active)) {
       if (shownPath.current) viewStates.current.set(shownPath.current, editor.saveViewState());
       editor.setModel(null); shownPath.current = null; setError(null);
       if (isFocusedPane()) requestAnimationFrame(focusNow);
@@ -319,7 +321,7 @@ export function EditorPane({ pane, active }: { pane: EditorPaneState; active: bo
       <div className="editor-body" tabIndex={-1}
         onWheel={(e) => { const ed = editorRef.current; if (e.target === e.currentTarget && ed && !rendered) ed.setScrollTop(ed.getScrollTop() + e.deltaY * scrollSpeed(settings)); }}
         onMouseDown={(e) => { if (e.target === e.currentTarget && !rendered && !error) { e.preventDefault(); editorRef.current?.focus(); } }}>
-        <div className={`editor-host${file && isMarkdown(file.path) ? ' is-note' : ''}`} ref={hostRef} style={{ display: rendered || error || graph || !file ? 'none' : undefined }} />
+        <div className={`editor-host${file && isMarkdown(file.path) ? ' is-note' : ''}`} ref={hostRef} style={{ display: rendered || error || graph || picture || !file ? 'none' : undefined }} />
         <div className="markdown" style={{ display: rendered && !error ? undefined : 'none' }}
           onMouseDown={(e) => { if (e.target === e.currentTarget) { e.preventDefault(); richHandle.current?.focus(); } }}>
           {file && rendered && settings.noteTitle && <NoteTitle path={file.path} toNote={() => richHandle.current?.focus()} note={richRef} alone={!richNote} />}
@@ -327,10 +329,11 @@ export function EditorPane({ pane, active }: { pane: EditorPaneState; active: bo
           <div ref={richRef} />
         </div>
         {graph && <GraphView root={graphRoot(graph)} />}
+        {picture && <PictureView key={picture} path={picture} />}
         {!file && <EmptyEditor />}
         {error && <div className="editor-error"><p>{error}</p><button onClick={() => closeFileTab(pane.id, pane.active!)}>Close this tab</button></div>}
       </div>
-      {file && !graph && !error && <WordCount editor={editorRef} rich={richRef} rendered={rendered} loaded={loaded} />}
+      {file && !graph && !picture && !error && <WordCount editor={editorRef} rich={richRef} rendered={rendered} loaded={loaded} />}
     </div>
   );
 }
@@ -552,6 +555,29 @@ function noteBoxes(scroller: HTMLElement, x0: number, y0: number, left: number, 
     }
   }
   return out;
+}
+
+/** Raster pictures open as pictures. An SVG is left out: it is text you may want to edit, and opens as that. */
+const PICTURE = /\.(png|jpe?g|gif|webp|avif|bmp|ico)$/i;
+export const isPicture = (path: string | null | undefined): path is string => !!path && PICTURE.test(path);
+
+/** A picture file, shown as itself: fitted to the pane, on a chequered ground so clear parts show as clear. A click
+ *  switches between fitted and its real size (which scrolls); its size in pixels sits in the corner. It is read
+ *  through the same address the pictures in notes use, and afresh each time it is shown. */
+function PictureView({ path }: { path: string }) {
+  const [size, setSize] = useState<{ w: number; h: number } | null>(null);
+  const [actual, setActual] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const src = useMemo(() => `astrolabe://app/__file${encodeURI(path).replace(/#/g, '%23').replace(/\?/g, '%3F')}?v=${Date.now()}`, [path]);
+  if (failed) return <div className="editor-error"><p>This picture could not be shown.</p></div>;
+  return (
+    <div className={`picture-view${actual ? ' is-actual' : ''}`} tabIndex={-1}>
+      <img src={src} alt="" draggable={false} title={actual ? 'Click to fit' : 'Click for real size'}
+        onLoad={(e) => setSize({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })}
+        onError={() => setFailed(true)} onClick={() => setActual(!actual)} />
+      {size && <div className="picture-size">{size.w} × {size.h}</div>}
+    </div>
+  );
 }
 
 /** The note's file name with its rendered text, without the extension: right-aligned beside the first line when that line is short enough, above the note otherwise. Editing it renames the file. */

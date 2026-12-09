@@ -111,6 +111,20 @@ body.is-resizing .zone { transition: none; }
 .tab-group > .toptab:is(.is-active, .is-shown)::before, .tab-group > .toptab:is(.is-active, .is-shown) + .toptab::before { display: none; }
 /* In a narrow segment the close button would leave no name at all, so there the pointer gets the name and ⌘W or a middle click closes. */
 .tab-group.is-dense > .toptab:not(.is-active):hover .toptab-close { display: none; }
+/* Horizon: on true black a panel a shade off the ground cannot be seen, so the tab in front is not marked by its fill
+   alone. While one of its terminals has the keyboard the whole block, number and all, is one lifted pill with a white
+   hairline round it and white words (a split tab's other terminals sit darker inside it); while the keyboard is in a
+   file the line is grey. The line is drawn over the segments, which would otherwise cover it. */
+html[data-theme-id="horizon"] .tab-group.is-front { background: var(--surface-hi); box-shadow: none; }
+html[data-theme-id="horizon"] .tab-group.is-front::after { content: ""; position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px var(--dim); pointer-events: none; }
+html[data-theme-id="horizon"] .tab-group.is-front:has(> .toptab.is-active) { background: color-mix(in srgb, var(--accent) 17%, var(--bg)); }
+html[data-theme-id="horizon"] .tab-group.is-front:has(> .toptab.is-active)::after { box-shadow: inset 0 0 0 1px var(--accent); }
+html[data-theme-id="horizon"] .tab-group > .toptab.is-active { background: none; color: var(--accent); box-shadow: none; }
+html[data-theme-id="horizon"] .tab-group > .toptab.is-shown { background: none; }
+html[data-theme-id="horizon"] .tab-group.is-front:has(> .toptab.is-active) > .toptab.is-shown { background: var(--surface); color: var(--dim); }
+html[data-theme-id="horizon"] .tab-group.is-front:has(> .toptab.is-active) .tab-num { color: var(--text); }
+html[data-theme-id="horizon"] .toptab.filetab.is-active { background: color-mix(in srgb, var(--accent) 17%, var(--bg)); color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+html[data-theme-id="horizon"] .toptab.filetab.is-shown { background: var(--surface-hi); box-shadow: inset 0 0 0 1px var(--dim); }
 /* The block's number, at its end: ⌘ and that digit bring the tab to the front. */
 .tab-num { flex: none; display: grid; place-items: center; padding: 0 7px 0 6px; font: 10.5px var(--mono); color: var(--faint); cursor: default; }
 .tab-num::before { content: attr(data-key); }
@@ -128,6 +142,7 @@ body.is-resizing .zone { transition: none; }
 /* A name too long for its tab fades out at the end instead of being cut with dots: every letter that fits shows. */
 .toptab-text { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 9px), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 9px), transparent); }
 /* A terminal gives the program's name the room: when the folder and the name do not both fit, the folder wraps onto a line above that is clipped away. */
+.toptab-rename { flex: 1; min-width: 0; height: 18px; padding: 0 4px; margin: 0 2px 0 -4px; border-radius: 4px; border: 1px solid var(--accent); background: var(--bg-deep); color: var(--text); font: inherit; outline: 0; }
 .toptab-text.is-path { display: flex; flex-wrap: wrap; align-content: flex-end; height: 16px; line-height: 16px; }
 .toptab-text.is-path .top-dir { flex: none; white-space: pre; }
 .toptab-text.is-path .top-app { flex: 0 1 auto; min-width: 0; max-width: 100%; overflow: hidden; }
@@ -396,6 +411,12 @@ body.is-dragging-files, body.is-dragging-files * { cursor: grabbing !important; 
 /* A note sits in a column in the middle of its editor, however wide the editor is: alone in the tab, beside a terminal, or one of several editors of any widths. The raw column is wider by its line numbers, so the text starts where the rendered text does. */
 .editor-pane .editor-host.is-note { left: max(0px, calc(50% - 25rem)); right: auto; width: min(100%, 50rem); }
 .editor-pane :is(.rich-head, .rich-note, .milkdown) { margin-left: auto; margin-right: auto; }
+/* A picture file open in an editor. */
+.picture-view { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 24px; overflow: hidden; outline: 0; }
+.picture-view img { max-width: 100%; max-height: 100%; object-fit: contain; cursor: zoom-in; border-radius: 2px; background: repeating-conic-gradient(color-mix(in srgb, var(--text) 9%, transparent) 0% 25%, color-mix(in srgb, var(--text) 3%, transparent) 0% 50%) 0 0 / 16px 16px; }
+.picture-view.is-actual { display: block; overflow: auto; }
+.picture-view.is-actual img { max-width: none; max-height: none; cursor: zoom-out; }
+.picture-size { position: absolute; right: 14px; bottom: 9px; font-size: 11px; color: var(--faint); pointer-events: none; }
 .editor-error { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; color: var(--dim); padding: 24px; text-align: center; }
 .editor-error p { margin: 0; max-width: 34em; }
 /* The counter in the bottom right corner of a note or a text file, and what a click on it opens (WordCount in EditorPane.tsx). It keeps clear of the scrollbar. */

@@ -1,4 +1,6 @@
-# Astrolabe
+# Starline
+
+A version of [Astrolabe](https://github.com/jackdougle/astrolabe) by Jack, with the Horizon theme, notifications, tab renaming, reopening closed tabs, box selection and a picture viewer added. The app itself is still called Astrolabe.
 
 A terminal for macOS with a code and notes editor built in. Commands run in blocks like Warp, code edits like VS Code, and Markdown notes edit like Notion, with an Obsidian-style graph on top. It's Electron, with xterm.js for the terminal, Monaco for code and the command input, and Milkdown for rendered Markdown.
 
@@ -22,6 +24,8 @@ zsh starts with Astrolabe's hooks added on top of your own startup files. The ho
 Your own prompt is kept by default, Powerlevel10k included. Set `"prompt": "astrolabe"` if you'd rather have the plain built-in one. bash and fish run as ordinary terminals without blocks.
 
 Tabs are named for the folder and the running program, like `~/project claude`. A tab's dot pulses while a command runs and stops when an agent is waiting on you. If a command finishes in a tab you aren't looking at, the tab flashes and keeps a green or red mark until you visit it.
+
+When the window isn't in front, a terminal that wants you sends a macOS notification instead: an agent (Claude Code, Codex, Antigravity) ended its turn or stopped to ask you something, a command that ran longer than ten seconds finished, or a program rang the bell or sent a notification of its own (OSC 9 or OSC 777). Clicking it takes you to that terminal, and the Dock icon counts the ones you haven't answered. Turn it off under Settings → Behaviour. macOS only shows notifications from an app with a signature of its own, so packaging signs the app for this Mac alone (ad hoc).
 
 ## Layout
 
@@ -52,7 +56,7 @@ The keyboard button at the bottom of the navigator lists every hotkey, and you c
 
 | | |
 |---|---|
-| ⌘T, ⌘D, ⇧⌘D | New terminal tab, split right, split down |
+| ⌘T, ⇧⌘T, ⌘D, ⇧⌘D | New terminal tab, reopen closed tab, split right, split down |
 | ⌘W, ⇧⌘W | Close the terminal or file you're in, close the whole tab |
 | ⌘U, ⇧⌘U | Hide this terminal, bring the hidden ones back (again: hide them again) |
 | ⌘1–9, ⌥⌘1–9 | Go to a terminal tab, go to an open file |
@@ -118,4 +122,4 @@ This launches the built app against a throwaway config folder and runs a scenari
 
 ## Not built yet
 
-Agent integrations, notifications, code signing, find in the rendered Markdown view, dropping a tab into another window's row, and a smooth cursor inside running programs.
+Agent integrations, code signing with a developer identity, find in the rendered Markdown view, dropping a tab into another window's row, and a smooth cursor inside running programs.
